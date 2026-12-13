@@ -20,6 +20,8 @@ Environment variables:
   TELEGRAM_CHAT_ID    your chat id
   GEMINI_API_KEY      from aistudio.google.com (free tier)
   GEMINI_MODEL        optional, default "gemini-flash-lite-latest"
+  GEMINI_FALLBACK_MODEL optional, default "gemini-flash-latest": tried when
+                      the main model fails; set it empty to disable
   DATA_DIR            optional: directory caching the big source datasets
   HISTORY_FILE        optional, default "history.json": no-repeat memory
   DRY_RUN=1           optional: print the message instead of sending it,
@@ -56,29 +58,47 @@ MAX_HADITH_CHARS = 1200        # skip very long narrations
 MAX_TAFSIR_CHARS = 6000        # keep the prompt small
 MAX_AYAH_CHARS = 3000          # Arabic + translation combined, so the message fits
 TELEGRAM_LIMIT = 4096
+RETRYABLE_4XX = {408, 429}     # timeout and rate limit; other 4xx errors are permanent
+# Gemini's free tier returns 503 "model overloaded" for minutes at a time, so
+# the AI step retries slowly. The budget covers every model and retry, and
+# leaves room inside the workflow's 30-minute timeout to still send the texts.
+AI_BUDGET_SECONDS = 20 * 60
+AI_ATTEMPTS = 6                # per model: waits of 15, 30, 60, 120, 240s between tries
+AI_BASE_DELAY = 15
 HISTORY_FILE = os.environ.get("HISTORY_FILE", "history.json")
 HISTORY_DAYS = 365             # don't repeat an ayah or hadith within this window
 
 
-def get_json(url, data=None, headers=None, attempts=3, base_delay=2, timeout=60):
-    """GET/POST a JSON url, retrying with exponential backoff."""
+def get_json(url, data=None, headers=None, attempts=3, base_delay=2, timeout=60, deadline=None):
+    """GET/POST a JSON url, retrying with exponential backoff.
+
+    Client errors that can never succeed on retry (4xx other than 408/429) are
+    raised at once. With `deadline` (a time.monotonic() value), no attempt or
+    wait runs past it: the last error is raised instead.
+    """
     host = urllib.parse.urlsplit(url).netloc  # never log the URL path: it may hold a token
     for attempt in range(attempts):
         try:
+            if deadline is not None:
+                timeout = min(timeout, max(1, deadline - time.monotonic()))
             req = urllib.request.Request(url, data=data, headers=headers or {})
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8"))
         except Exception as err:
+            permanent = False
             if isinstance(err, urllib.error.HTTPError):
+                permanent = 400 <= err.code < 500 and err.code not in RETRYABLE_4XX
                 try:
                     body = err.read().decode("utf-8", "replace")[:300]
                 except Exception:
                     body = ""
                 err = RuntimeError(f"HTTP {err.code} from {host}: {body}")
-            if attempt == attempts - 1:
+            delay = base_delay * (2 ** attempt)
+            out_of_time = deadline is not None and time.monotonic() + delay >= deadline
+            if permanent or out_of_time or attempt == attempts - 1:
                 raise err
-            print(f"{host}: attempt {attempt + 1}/{attempts} failed ({err}); retrying")
-            time.sleep(base_delay * (2 ** attempt))
+            print(f"{host}: attempt {attempt + 1}/{attempts} failed ({err}); retrying in {delay}s")
+            time.sleep(delay)
 
 
 # ---------- data ----------
@@ -237,6 +257,13 @@ def validate_reflection(result, n_hadiths):
     return out
 
 
+def gemini_models():
+    """The primary model, then a fallback for when the primary is overloaded."""
+    primary = os.environ.get("GEMINI_MODEL") or "gemini-flash-lite-latest"
+    fallback = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-flash-latest")
+    return [primary] + ([fallback] if fallback and fallback != primary else [])
+
+
 def reflect(ayah, hadiths):
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
@@ -244,9 +271,6 @@ def reflect(ayah, hadiths):
             return {"hadith_index": 0, "ayah_reflection": "(AI skipped: no GEMINI_API_KEY)",
                     "hadith_reflection": "(AI skipped: no GEMINI_API_KEY)"}
         raise RuntimeError("GEMINI_API_KEY is not set")
-    # the lite tier has "thinking" off by default; the full flash models think
-    # by default and routinely blew through even a 240s read timeout here
-    model = os.environ.get("GEMINI_MODEL", "gemini-flash-lite-latest")
     hadith_list = "\n\n".join(f"[{i}] ({h['ref']}) {h['text']}" for i, h in enumerate(hadiths))
     prompt = PROMPT.format(hadith_list=hadith_list, **ayah)
     body = json.dumps({
@@ -254,17 +278,34 @@ def reflect(ayah, hadiths):
         "generationConfig": {"responseMimeType": "application/json", "temperature": 0.6,
                              "maxOutputTokens": 2048},
     }).encode()
+    models = gemini_models()
+    end = time.monotonic() + AI_BUDGET_SECONDS
+    errors = []
+    for i, model in enumerate(models):
+        # split what's left of the budget evenly, so a slow primary model
+        # can't use up the time the fallback needs
+        deadline = time.monotonic() + (end - time.monotonic()) / (len(models) - i)
+        try:
+            return reflect_with(model, body, api_key, len(hadiths), deadline)
+        except Exception as e:
+            errors.append(f"{model}: {e}")
+            if i + 1 < len(models):
+                print(f"::warning::{model} failed ({e}); falling back to {models[i + 1]}")
+    raise RuntimeError("all Gemini models failed: " + " | ".join(errors))
+
+
+def reflect_with(model, body, api_key, n_hadiths, deadline):
+    # the lite tier has "thinking" off by default; the full flash models think
+    # by default and can need minutes, hence the long read timeout
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     last_err = None
     for _ in range(2):  # one retry if the output doesn't validate
-        # the free tier rate-limits aggressively (hence the slow backoff), and
-        # current "thinking" models often need well over 60s to respond
         resp = get_json(url, data=body, headers={
             "Content-Type": "application/json", "x-goog-api-key": api_key},
-            attempts=3, base_delay=10, timeout=240)
+            attempts=AI_ATTEMPTS, base_delay=AI_BASE_DELAY, timeout=240, deadline=deadline)
         try:
             text = resp["candidates"][0]["content"]["parts"][0]["text"]
-            return validate_reflection(json.loads(text), len(hadiths))
+            return validate_reflection(json.loads(text), n_hadiths)
         except (KeyError, IndexError, TypeError, ValueError) as e:
             last_err = e
     raise ValueError(f"AI output failed validation twice: {last_err}")

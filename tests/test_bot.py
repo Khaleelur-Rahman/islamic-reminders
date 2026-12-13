@@ -54,6 +54,48 @@ def test_get_json_reports_http_error_body(monkeypatch):
         bot.get_json("https://example.com/secret-token/path", attempts=2)
 
 
+def http_error_urlopen(code, calls):
+    import io
+    import urllib.error
+
+    def fake_urlopen(req, timeout=None):
+        calls.append(timeout)
+        raise urllib.error.HTTPError(req.full_url, code, "error", {}, io.BytesIO(b"{}"))
+    return fake_urlopen
+
+
+def test_get_json_retries_overloaded_server(monkeypatch):
+    calls, sleeps = [], []
+    monkeypatch.setattr(bot.urllib.request, "urlopen", http_error_urlopen(503, calls))
+    monkeypatch.setattr(bot.time, "sleep", sleeps.append)
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        bot.get_json("https://example.com/x", attempts=4, base_delay=15)
+    assert len(calls) == 4
+    assert sleeps == [15, 30, 60]
+
+
+def test_get_json_does_not_retry_permanent_client_errors(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bot.urllib.request, "urlopen", http_error_urlopen(404, calls))
+    monkeypatch.setattr(bot.time, "sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="HTTP 404"):
+        bot.get_json("https://example.com/x", attempts=5)
+    assert len(calls) == 1
+
+
+def test_get_json_stops_retrying_at_deadline(monkeypatch):
+    calls, now = [], [1000.0]
+    monkeypatch.setattr(bot.urllib.request, "urlopen", http_error_urlopen(503, calls))
+    monkeypatch.setattr(bot.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(bot.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        bot.get_json("https://example.com/x", attempts=10, base_delay=15,
+                     timeout=240, deadline=1100.0)
+    # tries at t=1000, 1015 and 1045; the next wait (60s) would pass the deadline
+    assert len(calls) == 3
+    assert calls[0] == 100.0  # the read timeout is capped at the time left
+
+
 # ---------- ayah selection ----------
 
 def test_pick_ayah_returns_verbatim_aligned_texts(monkeypatch):
@@ -211,12 +253,45 @@ def test_reflect_retries_once_on_bad_output(monkeypatch):
     assert len(calls) == 2
 
 
-def test_reflect_gives_up_after_two_bad_outputs(monkeypatch):
+def test_reflect_gives_up_after_two_bad_outputs_per_model(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
-    monkeypatch.setattr(bot, "get_json",
-                        lambda *a, **kw: gemini_response({"hadith_index": 99}))
-    with pytest.raises(ValueError, match="failed validation twice"):
+    calls = []
+
+    def fake(url, *a, **kw):
+        calls.append(url)
+        return gemini_response({"hadith_index": 99})
+
+    monkeypatch.setattr(bot, "get_json", fake)
+    with pytest.raises(RuntimeError, match="all Gemini models failed.*failed validation twice"):
         bot.reflect(AYAH, HADITHS)
+    assert len(calls) == 4  # two tries on the primary model, two on the fallback
+
+
+def test_reflect_falls_back_to_second_model(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_FALLBACK_MODEL", raising=False)
+    calls = []
+
+    def fake(url, *a, **kw):
+        calls.append(url)
+        if "flash-lite" in url:
+            raise RuntimeError("HTTP 503 from generativelanguage.googleapis.com: overloaded")
+        return gemini_response(GOOD)
+
+    monkeypatch.setattr(bot, "get_json", fake)
+    assert bot.reflect(AYAH, HADITHS) == GOOD
+    assert ["gemini-flash-lite-latest" in calls[0], "gemini-flash-latest" in calls[1]] == [True, True]
+
+
+def test_gemini_models_configuration(monkeypatch):
+    monkeypatch.setenv("GEMINI_MODEL", "model-a")
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "model-b")
+    assert bot.gemini_models() == ["model-a", "model-b"]
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "")      # empty disables the fallback
+    assert bot.gemini_models() == ["model-a"]
+    monkeypatch.setenv("GEMINI_FALLBACK_MODEL", "model-a")  # no point retrying the same model
+    assert bot.gemini_models() == ["model-a"]
 
 
 def test_safe_reflect_omits_reflections_on_total_failure(monkeypatch):

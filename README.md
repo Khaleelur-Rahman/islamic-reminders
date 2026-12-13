@@ -24,7 +24,9 @@ Telegram Bot API (delivery). No server, no database, Python stdlib only.
    should arrive within ~2 minutes.
 
 After that the schedule (23:00 UTC = 7:00 AM SGT, sometimes 5–15 min late)
-runs on its own. A failed run shows up as a failed Action; if only Gemini
+runs on its own. A failed run shows up as a failed Action. If Gemini is
+overloaded, the bot retries for several minutes and then tries a fallback
+model (`GEMINI_FALLBACK_MODEL`, default `gemini-flash-latest`). If every model
 fails, the texts are still sent, just without the reflection sections.
 
 Each run records what it sent in `history.json` (committed back by the
